@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildProjectionBase, buildProjection, projectedFreeCash } from '../projections'
+import { buildProjectionBase, buildProjection, buildProjectedBalanceSheet, projectedFreeCash,projectionDefaults,OWNER_PAY_LINE, OWNER_TAX_LINE, STAFF_LINE } from '../projections'
 import { buildTermLoan, addMonths } from '../termLoan'
 
 const accounts = [
@@ -108,6 +108,203 @@ describe('buildProjection', () => {
     expect(dec.payment).toBe(loan.schedule[0].payment)
     expect(dec.capacity).toBeCloseTo((dec.beforeOwner - 900 - 1.25 * dec.payment) / 1.1, 2)
     expect(dec.cashLeft).toBeCloseTo(dec.beforeOwner - dec.ownerCost - 900 - dec.payment, 2)
+  })
+})
+
+describe('the full P&L, coverage and the bank', () => {
+  const base = buildProjectionBase({ txns, accounts, now: NOW })
+  const opts = {
+    growthFirstPct: 10, growthAfterPct: 5, cogsPct: 80, expenseGrowthPct: 3, years: 2,
+    ownerPayCurrent: 700, ownerPayNow: 1210, ownerPayTarget: 4000, payrollTaxPct: 10,
+    drawsNow: 900, drawsAfter: 900, dscrTarget: 1.25, stepYm: '2027-03',
+  }
+
+  it('reads each expense account’s monthly average', () => {
+    expect(base.opexLines.map(l => [l.name, l.avg])).toEqual([['Payroll & Wages', 700], ['Rent', 1300]])
+  })
+
+  it('puts the owner’s pay in payroll and foots the lines to total expenses', () => {
+    const p = buildProjection(base, opts)
+    const feb = p.rows.find(r => r.ym === '2027-02'), mar = p.rows.find(r => r.ym === '2027-03')
+    // The payroll account is all the owner's here, so there is no staff line.
+    const opexNames = p.statement.opex.map(e => e.name)
+    expect(opexNames).toEqual([OWNER_TAX_LINE, OWNER_PAY_LINE, 'Rent'])
+    expect(feb.lines[OWNER_TAX_LINE]).toBe(121)
+    expect(mar.lines[OWNER_TAX_LINE]).toBe(400)
+    expect(feb.lines[OWNER_PAY_LINE]).toBe(1210)
+    expect(mar.lines[OWNER_PAY_LINE]).toBe(4000)
+    expect(mar.lines['Rent']).toBe(feb.lines['Rent'])
+    for (const r of [feb, mar]) {
+      expect(opexNames.reduce((s, n) => s + r.lines[n], 0)).toBeCloseTo(r.opexTotal, 1)
+      expect(r.opIncome).toBeCloseTo(r.grossProfit - r.opexTotal, 2)
+      expect(r.cashLeft).toBeCloseTo(r.cashBeforeDraws - r.draws, 2)
+    }
+    expect(mar.opexTotal - feb.opexTotal).toBeCloseTo(p.stepEffect.cost, 2)
+    expect(p.stepEffect).toMatchObject({ pay: 2790, tax: 279, cost: 3069, draws: 0 })
+    expect(feb.stepped).toBe(false)
+    expect(mar.stepped).toBe(true)
+  })
+
+  it('lays the statement out by account, keeps the staff and carries non-operating items', () => {
+    const accts = [
+      ...accounts.map(a => /Payroll|Rent/.test(a.name) ? { ...a, parent: a.name === 'Rent' ? '4100 Occupancy' : '4200 Labor' } : a),
+      { name: 'Payroll Taxes', pl_section: 'Operating Expenses', parent: '4200 Labor' },
+      { name: 'Donation', pl_section: 'Non-Operating Expenses' },
+    ]
+    const more = [...txns]
+    base.months.forEach(m => {
+      more.push({ transaction_date: `${m.ym}-15`, category: 'Payroll & Wages', amount: -300 }) // part-timers
+      more.push({ transaction_date: `${m.ym}-15`, category: 'Payroll Taxes', amount: -170 })
+      more.push({ transaction_date: `${m.ym}-09`, category: 'Donation', amount: -50 })
+    })
+    const b = buildProjectionBase({ txns: more, accounts: accts, now: NOW })
+    expect(b.nonOpAvg).toBe(50)
+    const p = buildProjection(b, { ...opts, expenseGrowthPct: 0 })
+    const r = p.rows[0]
+    expect(p.statement.revenue).toEqual(['Sales'])
+    expect(p.statement.deductions).toEqual(['Sales Tax'])
+    expect(p.statement.cogs).toEqual(['Product'])
+    expect(p.statement.otherExpense).toEqual(['Donation'])
+    expect(p.statement.opex.map(e => e.name)).toEqual(['4100 Occupancy', '4200 Labor'])
+    expect(p.statement.opex[1].children.map(c => c.name)).toEqual([OWNER_PAY_LINE, OWNER_TAX_LINE, STAFF_LINE])
+    // Revenue and sales tax by account foot to net revenue.
+    expect(r.lines['Sales'] - r.lines['Sales Tax']).toBeCloseTo(r.netRev, 2)
+    expect(r.lines['Sales Tax']).toBeCloseTo(660, 2)
+    expect(r.lines['Product']).toBe(r.cogs)
+    // Payroll 1,000 + taxes 170, less the owner's 700 × 1.1, is the staff.
+    expect(p.labor.staffAvg).toBe(400)
+    expect(r.lines[STAFF_LINE]).toBe(400)
+    expect(r.lines[OWNER_PAY_LINE] + r.lines[OWNER_TAX_LINE] + r.lines[STAFF_LINE] + r.lines['Rent']).toBeCloseTo(r.opexTotal, 2)
+    // The donation comes out of net income and of what is left for pay.
+    expect(r.lines['Donation']).toBe(50)
+    expect(r.netIncome).toBeCloseTo(r.opIncome - 50, 2)
+    expect(r.capacity).toBeCloseTo((r.grossProfit - r.opex - 50 - 900) / 1.1, 2)
+  })
+
+  it('drops a cost-of-goods account assumed to stop, keeping the total', () => {
+    const accts = [...accounts, { name: 'Shipping', pl_section: 'Cost of Goods Sold' }]
+    const b = buildProjectionBase({ txns: [...txns, { transaction_date: '2026-03-03', category: 'Shipping', amount: -40 }], accounts: accts, now: NOW })
+    expect(projectionDefaults(b).zeroCogs).toEqual(['Shipping'])
+    const kept = buildProjection(b, opts), p = buildProjection(b, { ...opts, zeroCogs: ['Shipping'] })
+    expect(kept.statement.cogs).toEqual(['Product', 'Shipping'])
+    expect(p.statement.cogs).toEqual(['Product'])
+    expect(p.rows[0].lines['Shipping']).toBeUndefined()
+    expect(p.rows[0].lines['Product']).toBe(p.rows[0].cogs)
+    expect(p.rows[0].cogs).toBe(kept.rows[0].cogs)
+  })
+
+  it('floors a month’s revenue and grows later years from it', () => {
+    const o = { ...opts, years: 2, startYm: '2027-01', revFloors: { '2026-11': 15000, '2026-12': 1000 } }
+    const p = buildProjection(base, o)
+    const at = ym => [...p.lead, ...p.rows].find(r => r.ym === ym)
+    expect(at('2026-11').netRev).toBe(15000)                 // lifted from 11,000
+    expect(at('2026-11').cogs).toBe(12000)
+    expect(at('2026-11').lines['Sales'] - at('2026-11').lines['Sales Tax']).toBeCloseTo(15000, 1)
+    expect(at('2027-11').netRev).toBe(16500)                 // +10% on the floored month
+    expect(at('2028-11').netRev).toBeCloseTo(16500 * 1.05, 2)
+    expect(at('2026-12').netRev).toBe(22000)                 // a floor below the projection does nothing
+    expect(at('2027-12').netRev).toBe(22000)
+    expect(at('2027-10').netRev).toBe(11000)
+  })
+
+  it('runs the bank from the opening balance, with the loan’s proceeds at closing', () => {
+    const loan = buildTermLoan({ amount: 30000, aprPct: 9, termMonths: 36, amortMonths: 36, closingDate: '2026-11-30', backTaxes: 10000 })
+    const p = buildProjection(base, { ...opts, loan, openingCash: 5000 })
+    const [nov, dec, jan] = p.rows
+    expect(nov.proceeds).toBe(20000)
+    expect(nov.bank).toBeCloseTo(5000 + nov.cashLeft + 20000, 2)
+    expect(dec.bank).toBeCloseTo(nov.bank + dec.cashLeft, 2)
+    expect(p.years[0].bank).toBe(p.rows[11].bank)
+    expect(p.bankMin.amount).toBe(Math.min(...p.rows.map(r => r.bank)))
+    // Coverage: net income plus interest, less draws, over the payment.
+    expect(nov.dscr).toBeNull()
+    expect(jan.payment).toBe(loan.schedule[0].payment)
+    expect(jan.principal).toBeCloseTo(jan.payment - jan.interest, 2)
+    expect(jan.dscr).toBeCloseTo((jan.netIncome + jan.interest - 900) / jan.payment, 6)
+    expect(p.stepEffect.dscrBefore - p.stepEffect.dscrAfter).toBeCloseTo(12 * 3069 / (12 * loan.payment), 2)
+  })
+
+  it('starts in a later month, carrying the lead-in months’ cash into the bank', () => {
+    const loan = buildTermLoan({ amount: 30000, aprPct: 9, termMonths: 36, amortMonths: 36, closingDate: '2026-11-30', backTaxes: 10000 })
+    const from = buildProjection(base, { ...opts, loan, openingCash: 5000 })
+    const p = buildProjection(base, { ...opts, loan, openingCash: 5000, startYm: '2027-01' })
+    expect(p.rows).toHaveLength(24)
+    expect(p.rows[0].ym).toBe('2027-01')
+    expect(p.years[0]).toMatchObject({ from: '2027-01', to: '2027-12' })
+    expect(p.lead.map(r => r.ym)).toEqual(['2026-11', '2026-12'])
+    // Year one is all of 2027 at the first-year rate; the lead-in uses it too.
+    expect(p.rows[10].netRev).toBe(11000)
+    expect(p.rows[12].netRev).toBeCloseTo(11550, 2)
+    expect(p.lead[1].netRev).toBe(22000)
+    // November, December and the proceeds are in the opening balance.
+    expect(p.startBank).toBe(from.rows[1].bank)
+    expect(p.rows[0].bank).toBeCloseTo(p.startBank + p.rows[0].cashLeft, 2)
+    expect(p.years[0].proceeds).toBe(0)
+    expect(projectedFreeCash(base, { ...opts, startYm: '2027-01' }, { ownerPayCurrent: 700, payrollTaxPct: 10 }).byYm['2026-12']).toBeDefined()
+  })
+
+  it('leaves the proceeds out when the loan closed before the projection starts', () => {
+    const loan = buildTermLoan({ amount: 30000, aprPct: 9, termMonths: 36, amortMonths: 36, closingDate: '2026-10-05' })
+    const p = buildProjection(base, { ...opts, loan, openingCash: 5000 })
+    expect(p.rows.every(r => r.proceeds === 0)).toBe(true)
+  })
+})
+
+describe('buildProjectedBalanceSheet', () => {
+  const base = buildProjectionBase({ txns, accounts, now: NOW })
+  const loan = buildTermLoan({ amount: 30000, aprPct: 9, termMonths: 36, amortMonths: 36, closingDate: '2026-11-30',
+    originationPct: 2, backTaxes: 6000, cardPayoff: 2000, accountantPayable: 4000 })
+  const p = buildProjection(base, {
+    growthFirstPct: 10, cogsPct: 80, years: 2, ownerPayCurrent: 700, ownerPayNow: 700, payrollTaxPct: 10,
+    drawsNow: 900, drawsAfter: 900, loan, openingCash: 5000, startYm: '2027-01',
+  })
+  const ledger = [
+    { section: 'Current Assets', name: 'Cash — Checking', balance: 4800, kind: 'cash' },
+    { section: 'Current Assets', name: 'Inventory', balance: 20000, kind: null },
+    { section: 'Current Liabilities', name: 'Capital One', balance: 61, kind: 'card' },
+    { section: 'Current Liabilities', name: 'Sales Tax Payable', balance: 6300, kind: 'salesTax' },
+  ]
+  const bs = buildProjectedBalanceSheet(p, base, { ledger, loan })
+  const row = (key, name) => bs.sections.find(s => s.key === key).rows.find(r => r.name === name).values
+
+  it('opens as the books end, at the payoff figures, and clears them at closing', () => {
+    expect(bs.columns[0]).toBe('2026-10')
+    expect(bs.columns[1]).toBe('2027-01')
+    expect(row('currentAssets', 'Cash')[0]).toBe(5000)
+    expect(row('currentAssets', 'Cash')[1]).toBe(p.rows[0].bank)
+    expect(row('currentAssets', 'Inventory')).toEqual(bs.columns.map(() => 20000))
+    expect(row('currentLiabilities', 'Capital One').slice(0, 2)).toEqual([2000, 0])
+    expect(row('currentLiabilities', 'Sales Tax Payable').slice(0, 2)).toEqual([6000, 0])
+    expect(row('currentLiabilities', 'Accounts payable — accountant').slice(0, 2)).toEqual([4000, 0])
+  })
+
+  it('splits the loan into what is due within twelve months and beyond', () => {
+    const cur = row('currentLiabilities', 'Term loan — due within 12 months')
+    const long = row('longTermLiabilities', 'Term loan — due beyond 12 months')
+    expect(cur[0]).toBe(0) // not closed yet
+    const jan = loan.schedule[0], janNext = loan.schedule[12]
+    expect(cur[1] + long[1]).toBeCloseTo(jan.balance, 2)
+    expect(long[1]).toBe(janNext.balance)
+    expect(cur[1]).toBeCloseTo(loan.schedule.slice(1, 13).reduce((s, r) => s + r.principal, 0), 1)
+    // Two years on, less than a year of the loan is left: all of it current.
+    const last = bs.columns.length - 1
+    expect(long[last]).toBe(0)
+    expect(cur[last]).toBe(loan.schedule[23].balance)
+  })
+
+  it('moves equity by net income less draws, and by the fee at closing', () => {
+    const lead = p.lead.reduce((s, r) => s + r.netIncome - r.draws, 0)
+    expect(bs.equity[1] - bs.equity[0]).toBeCloseTo(lead + p.rows[0].netIncome - 900 - loan.fee, 1)
+    expect(bs.equity[2] - bs.equity[1]).toBeCloseTo(p.rows[1].netIncome - 900, 1)
+    expect(bs.workingCapital[1]).toBeCloseTo(bs.sections[0].totals[1] - bs.sections[2].totals[1], 2)
+  })
+
+  it('leaves the ledger’s liabilities alone when there is no loan', () => {
+    const plain = buildProjection(base, { cogsPct: 80, years: 1, openingCash: 5000 })
+    const b = buildProjectedBalanceSheet(plain, base, { ledger })
+    const cl = b.sections.find(s => s.key === 'currentLiabilities')
+    expect(cl.rows.map(r => [r.name, r.values[0], r.values[12]])).toEqual([['Capital One', 61, 61], ['Sales Tax Payable', 6300, 6300]])
+    expect(b.sections.find(s => s.key === 'longTermLiabilities').rows).toEqual([])
   })
 })
 

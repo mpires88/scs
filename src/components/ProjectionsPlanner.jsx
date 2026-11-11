@@ -19,7 +19,8 @@ import Link from 'next/link'
 import { supabase, fetchAll } from '../lib/supabase'
 import { fetchAccounts } from '../lib/chartOfAccounts'
 import { getSetting, setSetting } from '../lib/settings'
-import { buildProjectionBase, buildProjection, projectionDefaults } from '../lib/projections'
+import { buildProjectionBase, buildProjection, buildProjectedBalanceSheet, projectionDefaults } from '../lib/projections'
+import { buildBalanceSheet } from '../lib/balanceSheet'
 import { buildTermLoan } from '../lib/termLoan'
 import { T, fmt, fmtK, fmtYm, fmtPeriod } from '../lib/theme'
 import InfoTip from './InfoTip'
@@ -34,7 +35,24 @@ const OWNER_DEFAULTS = {
   ownerPayCurrent: 700, ownerPayProposed: 700, ownerPayTarget: 4000,
   payrollTaxPct: 7.65, dscrTarget: 1.25, ownerPayStepDate: '',
   ssdiOn: true, ssdiBenefit: 0,
+  openingCash: 0, cashFloor: 0,
 }
+
+const nextMonth = ym => { const [y, m] = ym.split('-').map(Number); return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}` }
+// One column grid for the P&L/cash table and the balance sheet under it, so
+// a month sits in the same place in both: label, the periods, then one wider
+// closing column (the P&L's Year total; the balance sheet's opening balances).
+const GRID = { label: 214, month: 59, year: 96, last: 84 }
+const gridWidth = (n, yearView, hasLast) => GRID.label + n * (yearView ? GRID.year : GRID.month) + (hasLast ? GRID.last : 0)
+const gridCols = (n, yearView, hasLast) => (
+  <colgroup>
+    <col style={{ width: GRID.label }} />
+    {Array.from({ length: n }, (_, i) => <col key={i} style={{ width: yearView ? GRID.year : GRID.month }} />)}
+    {hasLast && <col style={{ width: GRID.last }} />}
+  </colgroup>
+)
+const HILITE = '#FFF4D6'
+const AMBER = '#B45309'
 
 
 function ChartTip({ active, payload, label }) {
@@ -56,6 +74,7 @@ export default function ProjectionsPlanner({ clientId }) {
   const [base,    setBase]    = useState(null)
   const [inputs,  setInputs]  = useState(null)
   const [loanSc,  setLoanSc]  = useState(null) // the saved term-loan scenario, as stored
+  const [ledger,  setLedger]  = useState([])   // the books' closing balance-sheet lines
   const [loading, setLoading] = useState(true)
   const [error,   setError]   = useState(null)
   const [msg,     setMsg]     = useState('')
@@ -66,18 +85,35 @@ export default function ProjectionsPlanner({ clientId }) {
     ;(async () => {
       setLoading(true); setError(null)
       try {
-        const [rows, coa, saved, loanSaved] = await Promise.all([
+        // No category filter: the balance sheet needs every cash movement.
+        const [rows, coa, reg, saved, loanSaved] = await Promise.all([
           fetchAll(() => supabase.from('bank_transactions')
-            .select('transaction_date, amount, category')
-            .eq('client_id', clientId).not('category', 'is', null).neq('category', '')
+            .select('transaction_date, amount, category, account')
+            .eq('client_id', clientId)
             .order('transaction_date').order('id')),
           fetchAccounts(clientId),
+          getSetting(clientId, 'ledger_accounts', []).catch(() => []),
           getSetting(clientId, SCENARIO_KEY, null).catch(() => null),
           getSetting(clientId, LOAN_KEY, null).catch(() => null),
         ])
         if (cancelled) return
         const b = buildProjectionBase({ txns: rows ?? [], accounts: coa.accounts, now: new Date() })
         setBase(b)
+        // The ledger's balance sheet as the books end — where the projected
+        // one starts. Cash and card lines are the sheet's derived rows.
+        if (b) {
+          const sheet = buildBalanceSheet({
+            txns: rows ?? [], accounts: coa.accounts, registry: Array.isArray(reg) ? reg : [],
+            year: +b.endYm.slice(0, 4), columns: [+b.endYm.slice(5, 7)],
+          })
+          const col = +b.endYm.slice(5, 7)
+          setLedger((sheet?.sections ?? []).filter(s => s.section !== 'Equity').flatMap(s => s.rows.map(r => ({
+            section: s.section, name: r.name, balance: r.byMonth?.[col] ?? 0,
+            kind: r.derived && s.section === 'Current Assets' ? 'cash'
+              : r.derived && s.section === 'Current Liabilities' ? 'card'
+              : /sales tax/i.test(r.name) ? 'salesTax' : null,
+          }))))
+        }
         setInputs({ ...projectionDefaults(b), ...(saved ?? {}) })
         setLoanSc(loanSaved)
       } catch (e) {
@@ -122,6 +158,7 @@ export default function ProjectionsPlanner({ clientId }) {
       dscrTarget:      owner.dscrTarget,
       stepYm:          owner.ownerPayStepDate ? owner.ownerPayStepDate.slice(0, 7) : null,
       loan:            inputs.includeLoan ? loan : null,
+      openingCash:     owner.openingCash,
     })
   }, [base, inputs, owner, loan])
 
@@ -163,7 +200,7 @@ export default function ProjectionsPlanner({ clientId }) {
   // Revenue chart: the baseline year as actuals, then the projection.
   const revData = [
     ...base.months.map(m => ({ label: fmtYm(m.ym), actual: m.netRev, projected: null })),
-    ...(proj?.rows ?? []).map(r => ({ label: fmtYm(r.ym), actual: null, projected: r.netRev })),
+    ...[...(proj?.lead ?? []), ...(proj?.rows ?? [])].map(r => ({ label: fmtYm(r.ym), actual: null, projected: r.netRev })),
   ]
   const capData = (proj?.rows ?? []).map(r => ({
     label: fmtYm(r.ym), month: r.capacity, avg12: r.capacity12,
@@ -253,9 +290,32 @@ export default function ProjectionsPlanner({ clientId }) {
             {row('growthAfterPct', 'Revenue growth each year after', '%', 'Growth in every following year, compounding on the year before.', { negative: true })}
             {row('cogsPct', 'Cost of goods', '% of rev', `Cost of goods as a share of net revenue, held flat. The ledger’s last twelve months ran ${base.cogsPct != null ? base.cogsPct.toFixed(1) + '%' : '—'} (months whose cost of goods isn’t booked yet are left out).`)}
             {row('expenseGrowthPct', 'Expense growth per year', '%', `Operating expenses, other than the owner’s pay, rise this much a year. They start from the last twelve months’ average of ${fmt(base.opexAvg)}/month, less the owner’s current pay and its payroll tax: ${fmt(proj?.opexExOwner)}/month.`, { negative: true })}
+            <div style={inputRow}>
+              <span style={inputLabel}>
+                Start the projection in
+                <InfoTip title="Start the projection in">The first month shown; each projected year runs twelve months from it. The books end in {fmtPeriod(base.endYm)}, so any months before the start are still worked out — at next year’s growth rate — and their cash and any loan proceeds carry into the opening bank balance. The Term Loan Planner follows the same start.</InfoTip>
+              </span>
+              <input type="month" value={inputs.startYm ?? ''} min={nextMonth(base.endYm)}
+                onChange={e => setField('startYm', e.target.value || null)}
+                style={{ fontSize: 12, padding: '3px 6px', border: `1px solid ${T.border}`, borderRadius: 5, color: T.charcoal, background: '#fff' }} />
+            </div>
+            {(proj?.lead ?? []).map(r => (
+              <div key={r.ym} style={inputRow}>
+                <span style={inputLabel}>
+                  {fmtYm(r.ym)} net sales, at least
+                  <InfoTip title={`${fmtPeriod(r.ym)} net sales, at least`}>
+                    {fmtPeriod(r.ym)} isn’t closed in the books yet, so it is projected from the same month last year. If you know it is running higher, enter the least its net revenue (after sales tax) will be. The month is lifted to that figure, and the same month in later years grows from it. Leave at 0 for no floor. Projected now: {fmt(r.netRev)}.
+                  </InfoTip>
+                </span>
+                <CommitInput value={inputs.revFloors?.[r.ym] ?? 0} suffix="$"
+                  onCommit={v => setField('revFloors', { ...(inputs.revFloors ?? {}), [r.ym]: v })} />
+              </div>
+            ))}
             {row('years', 'Years to project', 'yrs', 'How far ahead to look, 1–10 years.')}
             {row('drawsNow', 'Owner draws / month', '$', `What the owner takes out besides payroll — the car payment, its insurance, gas. The last twelve months averaged ${fmt(base.drawsAvg)}/month. Draws aren’t an expense and carry no payroll tax, but they leave the bank, so they come out of the cash and out of what’s left for pay.`)}
             {row('drawsAfter', 'Draws after the step-up', '$', 'Draws once he is at the target pay — lower if he starts paying the car and gas out of his own pay. The pay-capacity figures use this one.')}
+            {row('openingCash', 'Bank balance at the start', '$', `What is in the shop’s bank account as ${fmtPeriod((proj?.lead[0] ?? proj?.rows[0])?.ym)} begins — the month after the books end — before any loan money. The bank balance line in the table starts here. It is the Term Loan Planner’s “Bank balance at closing” — the same figure on both pages.`, { owner: true })}
+            {row('cashFloor', 'Bank balance to keep', '$', 'The least you want in the bank. Months that end below it are flagged in the table. Shared with the Term Loan Planner.', { owner: true })}
             <div className="pj-controls" style={{ margin: '6px 0 0', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {base.cogsPct != null && Math.abs(inputs.cogsPct - base.cogsPct) > 0.05 && (
                 <button style={btnSec} onClick={() => setField('cogsPct', base.cogsPct)}>Use the ledger’s {base.cogsPct.toFixed(1)}% cost of goods</button>
@@ -409,40 +469,118 @@ export default function ProjectionsPlanner({ clientId }) {
               </div>
             </div>
             {(() => {
+              const lo = proj.bankMin, floor = Number(owner.cashFloor) || 0
+              const firstShort = proj.rows.find(r => r.bank < 0)
+              const drawsTxt = inputs.drawsNow === inputs.drawsAfter ? `${fmt(inputs.drawsNow)}/month` : `${fmt(inputs.drawsNow)}/month, then ${fmt(inputs.drawsAfter)}`
+              const [color, text] = firstShort
+                ? [T.danger, <>There isn’t enough cash for the owner’s draws of {drawsTxt}: starting from {fmt(proj.startBank)}, the bank runs out in <strong>{fmtPeriod(firstShort.ym)}</strong> and is {fmt(-lo.amount)} short at its lowest ({fmtPeriod(lo.ym)}).</>]
+                : lo.amount < floor
+                  ? [AMBER, <>The draws of {drawsTxt} are covered, but the bank dips to <strong>{fmt(lo.amount)}</strong> in {fmtPeriod(lo.ym)} — below the {fmt(floor)} you want to keep.</>]
+                  : [T.success, <>The draws of {drawsTxt} are covered in every month: starting from {fmt(proj.startBank)}, the bank never ends a month below <strong>{fmt(lo.amount)}</strong> ({fmtPeriod(lo.ym)}).</>]
+              const leadSum = k => proj.lead.reduce((s, r) => s + r[k], 0)
+              // Only what is left of the loan after the payoffs reaches the bank.
+              const payoffs = loan ? [[loan.taxes, 'back taxes'], [loan.cards, 'the credit card'], [loan.accountant, 'the accountant'], [loan.fee, 'the loan fee']].filter(([v]) => v > 0) : []
+              const payoffNote = loan && <>the {fmt(Number(loanSc.amount))} loan less {payoffs.map(([v, what], i) => <span key={what}>{i ? ', ' : ''}{fmt(v)} for {what}</span>)}, all paid at closing</>
+              return (
+                <p style={{ fontSize: 11.5, color, margin: '0 0 10px', lineHeight: 1.6 }}>
+                  {text}
+                  {proj.lead.length > 0 && (
+                    <span style={{ color: '#6b7280' }}>
+                      {' '}The {fmt(proj.startBank)} opening balance for {fmtPeriod(proj.rows[0].ym)} is the {fmt(proj.openingCash)} in the bank
+                      as {fmtPeriod(proj.lead[0].ym)} begins, {leadSum('cashLeft') < 0 ? 'less' : 'plus'} {fmt(Math.abs(leadSum('cashLeft')))} projected
+                      for {fmtYm(proj.lead[0].ym)}–{fmtYm(proj.lead[proj.lead.length - 1].ym)}
+                      {leadSum('proceeds') ? <>, plus {fmt(leadSum('proceeds'))} of loan proceeds — {payoffNote}</> : null}.
+                    </span>
+                  )}
+                </p>
+              )
+            })()}
+            {(() => {
               const yearView = view === 'all'
               const cols = yearView ? proj.years : proj.rows.filter(r => r.yr === (proj.years[view] ? view : 0))
               const total = yearView ? null : proj.years[proj.years[view] ? view : 0]
               const colLabel = c => yearView ? `Year ${c.yr + 1}` : fmtYm(c.ym)
+              const se = proj.stepEffect
+              const floor = Number(owner.cashFloor) || 0
+              const cover = Number(owner.dscrTarget) || 1
+              const st = proj.statement, lab = proj.labor
+              const sumOf = names => c => names.reduce((s, n) => s + (c.lines[n] ?? 0), 0)
+              const acctLine = (name, indent) => ({ k: `l-${name}`, label: name, indent, val: c => c.lines[name] })
+              // One statement section: heading, its accounts, its total.
+              const section = (title, names, { extra = [], fallback = null, tip = null } = {}) => {
+                const rowsIn = names.length ? names.map(n => acctLine(n, 16)) : fallback ? [fallback] : []
+                if (!rowsIn.length && !extra.length) return []
+                const keys = extra.map(x => x.k)
+                return [
+                  { head: title, k: `h-${title}` },
+                  ...rowsIn, ...extra,
+                  { k: `t-${title}`, label: `Total ${title}`, bold: true, rule: true, tip,
+                    val: c => (names.length ? sumOf(names)(c) : fallback ? c[fallback.k] : 0) + keys.reduce((s, k) => s + c[k], 0) },
+                ]
+              }
+              const opexLine = (d, indent) => ({
+                ...acctLine(d.name, indent), hl: d.role === 'wages' || d.role === 'tax',
+                tip: d.role === 'wages' ? `His gross pay through payroll — ${fmt(owner.ownerPayProposed)}/month until the step-up, ${fmt(target)} after.`
+                  : d.role === 'tax' ? `The shop’s ${Number(owner.payrollTaxPct)}% payroll tax on the owner’s pay.`
+                  : d.role === 'staff' ? `Everyone on payroll but the owner. The ledger’s Payroll & Wages (${fmt(lab.wagesAvg)}/month) and Payroll Taxes (${fmt(lab.taxesAvg)}/month) averaged ${fmt(lab.wagesAvg + lab.taxesAvg)} together over the last twelve months; the owner’s ${fmt(owner.ownerPayCurrent)} with its payroll tax is ${fmt(lab.ownerCost)} of that, and the other ${fmt(lab.staffAvg)} is the part-time staff. It carries on and rises with expenses. The two accounts are shown together because the ledger books net paychecks in one and all the withholding in the other.`
+                  : null,
+              })
               const lines = [
-                { k: 'netRev',      label: 'Net revenue' },
-                { k: 'cogs',        label: 'Cost of goods', neg: true },
-                { k: 'grossProfit', label: 'Gross profit', bold: true, rule: true },
-                { k: 'opex',        label: 'Operating expenses', neg: true, tip: 'Everything but the owner’s pay.' },
-                { k: 'beforeOwner', label: 'Before owner pay', bold: true, rule: true },
-                { k: 'ownerPay',    label: 'Owner pay (gross)', neg: true },
-                { k: 'payrollTax',  label: 'Employer payroll tax', neg: true },
-                { k: 'interest',    label: 'Loan interest', neg: true, hide: !loanActive },
-                { k: 'netIncome',   label: 'Net income', bold: true, rule: true, tip: 'Before income tax.' },
-                { k: 'draws',       label: 'Owner draws', neg: true, tip: 'Car, insurance, gas — out of cash, not an expense, no payroll tax.' },
-                { k: 'payment',     label: 'Loan payment (principal + interest)', neg: true, hide: !loanActive, tip: 'Interest is already in net income; the cash line takes the whole payment.' },
+                ...section('Revenue', st.revenue),
+                ...section('Deductions to Income', st.deductions),
+                { k: 'netRev',      label: 'NET REVENUE', computed: true },
+                ...section('Cost of Goods Sold', st.cogs, { fallback: { k: 'cogs', label: 'Cost of goods', indent: 16 } }),
+                { k: 'grossProfit', label: 'GROSS PROFIT', computed: true },
+                { head: 'Operating Expenses', k: 'h-opex' },
+                ...st.opex.flatMap(en => en.kind === 'row' ? [opexLine(en, 16)] : [
+                  { head: en.name, k: `g-${en.name}`, sub: true },
+                  ...en.children.map(ch => opexLine(ch, 30)),
+                  { k: `gt-${en.name}`, label: `Total ${en.name}`, indent: 16, bold: true, val: sumOf(en.children.map(ch => ch.name)),
+                    hl: en.children.some(ch => ch.role === 'wages' || ch.role === 'tax') },
+                ]),
+                { k: 'opexTotal',   label: 'Total Operating Expenses', bold: true, rule: true, hl: true },
+                { k: 'opIncome',    label: 'OPERATING INCOME', computed: true, hl: true },
+                ...section('Non-Operating Income', st.otherIncome),
+                ...section('Non-Operating Expenses', st.otherExpense, {
+                  extra: loanActive ? [{ k: 'interest', label: 'Interest — term loan', indent: 16, tip: 'The interest part of the term loan’s payment. The principal part is in the cash section below.' }] : [],
+                  tip: 'The ledger’s non-operating accounts carry on at their last-twelve-month average, rising with expenses. Card interest is kept even though the loan pays the card off at closing — drop it by hand if the card stays at zero.',
+                }),
+                { k: 'netIncome',   label: 'NET INCOME', computed: true, net: true, hl: true, tip: 'Before income tax.' },
+                { head: 'Cash', k: 'h-cash' },
+                { k: 'principal',   label: 'Loan principal', neg: true, hide: !loanActive, tip: 'The part of the loan payment that isn’t interest. Interest is already in net income.' },
                 { k: 'balloon',     label: 'Loan balloon', neg: true, hide: !loanActive || !proj.rows.some(r => r.balloon) },
-                { k: 'cashLeft',    label: 'Cash left over', bold: true, rule: true, tip: 'Before income tax and before any inventory build-up growth needs.' },
-                { k: 'cumCash',     label: 'Running total', hide: yearView, muted: true },
-                { k: 'ssdi',        label: 'SSDI check', muted: true, rule: true, hide: !ssdi, tip: 'His benefit, paid until the step-up. Not shop money — shown so the total below is everything he receives.' },
+                { k: 'cashBeforeDraws', label: 'Cash before owner draws', bold: true, rule: true, hl: true, tip: 'What the month leaves to pay the owner’s draws from, after his payroll and the loan payment.' },
+                { k: 'draws',       label: 'Owner draws', neg: true, hl: !!se?.draws, tip: 'Car, insurance, gas — out of cash, not an expense, no payroll tax.' },
+                { k: 'cashLeft',    label: 'Cash left over', bold: true, rule: true, hl: true, tip: 'Before income tax and before any inventory build-up growth needs. Negative means the month’s draws came out of the bank balance.' },
+                { k: 'proceeds',    label: 'Loan proceeds to the bank', hide: !proj.rows.some(r => r.proceeds), tip: loan ? `What is left of the ${fmt(Number(loanSc.amount))} loan after the payoffs at closing: ${fmt(loan.taxes)} of back taxes, ${fmt(loan.cards)} to the credit card, ${fmt(loan.accountant)} to the accountant and the ${fmt(loan.fee)} fee.` : null },
+                { k: 'bank',        label: yearView ? 'Bank balance, end of year' : 'Bank balance, end of month', bold: true, rule: true, hl: true, level: true,
+                  tip: `Starts from ${fmt(proj.startBank)} as ${fmtPeriod(proj.rows[0].ym)} begins and adds what each month leaves. Red below zero${floor ? `, amber below the ${fmt(floor)} you want to keep` : ''}.` },
+                { k: 'bankMin',     label: 'Lowest bank balance in the year', hide: !yearView, level: true, val: c => c.bankMin.amount },
+                { k: 'dscr',        label: 'Loan coverage (DSCR)', bold: true, rule: true, hl: true, ratio: true, hide: !loanActive,
+                  tip: `Net income with the loan’s interest added back, less owner draws, divided by the loan payment. Single months swing with the season — the year column is the one to judge. Red below 1.00×, amber below the ${cover.toFixed(2)}× target.${se?.dscrBefore != null ? ` Over the twelve months from the step-up it goes from ${se.dscrBefore.toFixed(2)}× to ${se.dscrAfter.toFixed(2)}×.` : ''}` },
+                { head: 'The owner', k: 'h-owner' },
+                { k: 'ssdi',       label: 'SSDI check', muted: true, rule: true, hide: !ssdi, tip: 'His benefit, paid until the step-up. Not shop money — shown so the total below is everything he receives.' },
                 { k: 'toOwner',     label: ssdi ? 'To the owner (payroll + draws + SSDI)' : 'To the owner (payroll + draws)', muted: true, rule: !ssdi, tip: ssdiOn ? 'Gross payroll, draws and any SSDI check — everything that reaches him. SSDI looks at the payroll part.' : 'Gross payroll plus draws — everything that reaches him.' },
                 { k: 'capacity',    label: yearView ? 'Pay it can carry (avg / mo)' : 'Pay it can carry', muted: true, tip: 'The most gross owner pay this month could carry, payroll tax and loan coverage included.' },
-              ].filter(l => !l.hide)
+              ].filter(l => !l.hide).map(l => l.computed ? { ...l, bold: true, rule: true } : l)
+              const get = (c, l) => l.val ? l.val(c) : c[l.k]
               const cell = (key, v, l, extra = {}) => {
                 const val = l.neg ? -v : v
+                const color = l.ratio ? (v == null ? '#9ca3af' : v < 1 ? T.danger : v < cover ? AMBER : T.navy)
+                  : l.level ? (v < 0 ? T.danger : v < floor ? AMBER : l.bold ? T.navy : T.charcoal)
+                  : val < 0 && (l.bold || l.muted) ? T.danger : l.muted ? '#6b7280' : l.bold ? T.navy : T.charcoal
                 return (
-                  <td key={key} style={{ ...tCell, fontWeight: l.bold ? 600 : 400, color: val < 0 && (l.bold || l.muted) ? T.danger : l.muted ? '#6b7280' : l.bold ? T.navy : T.charcoal, ...extra }}>
-                    {v ? (val < 0 ? `(${fmt(-val).slice(1)})` : fmt(val).slice(1)) : '—'}
+                  <td key={key} style={{ ...tCell, fontWeight: l.bold ? 600 : 400, color, ...extra }}>
+                    {l.ratio ? (v == null ? '—' : `${v.toFixed(2)}×`)
+                      : v ? (val < 0 ? `(${fmt(-val).slice(1)})` : fmt(val).slice(1)) : '—'}
                   </td>
                 )
               }
+              const span = cols.length + 1 + (total ? 1 : 0)
               return (
                 <div style={{ overflowX: 'auto' }}>
-                  <table style={{ borderCollapse: 'collapse', fontSize: 11.5 }}>
+                  <table style={{ borderCollapse: 'collapse', fontSize: 11.5, tableLayout: 'fixed', width: gridWidth(cols.length, yearView, !!total) }}>
+                    {gridCols(cols.length, yearView, !!total)}
                     <thead>
                       <tr>
                         <th style={{ ...tHead, textAlign: 'left', position: 'sticky', left: 0, background: T.card }}>{yearView ? '' : `${fmtYm(cols[0].ym)}–${fmtYm(cols[cols.length - 1].ym)}`}</th>
@@ -453,15 +591,21 @@ export default function ProjectionsPlanner({ clientId }) {
                       </tr>
                     </thead>
                     <tbody>
-                      {lines.map(l => (
-                        <tr key={l.k} style={{ borderTop: l.rule ? `1px solid ${T.border}` : '1px solid #F0EEE9' }}>
-                          <td style={{ ...tName, fontWeight: l.bold ? 600 : 400, color: l.bold ? T.navy : l.muted ? '#6b7280' : T.charcoal, position: 'sticky', left: 0, background: T.card }}>
+                      {lines.map(l => l.head ? (
+                        <tr key={l.k} style={{ borderTop: l.sub ? '1px solid #F0EEE9' : `1px solid ${T.border}` }}>
+                          <td colSpan={span} style={l.sub
+                            ? { ...tName, paddingLeft: 16, fontWeight: 600, color: T.charcoal }
+                            : { ...tName, paddingTop: 9, fontSize: 9.5, fontWeight: 700, color: T.gold, textTransform: 'uppercase', letterSpacing: '.06em' }}>
+                            <span style={{ position: 'sticky', left: l.sub ? 16 : 0 }}>{l.head}</span>
+                          </td>
+                        </tr>
+                      ) : (
+                        <tr key={l.k} style={{ borderTop: l.rule ? `1px solid ${T.border}` : '1px solid #F0EEE9', borderBottom: l.net ? `2px solid ${T.navy}` : undefined, background: l.computed ? T.page : undefined }}>
+                          <td style={{ ...tName, whiteSpace: 'normal', minWidth: 190, maxWidth: 250, paddingLeft: l.indent ?? 0, fontWeight: l.bold ? (l.computed ? 700 : 600) : 400, color: l.bold ? T.navy : l.muted ? '#6b7280' : T.charcoal, position: 'sticky', left: 0, background: l.computed ? T.page : T.card }}>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{l.label}{l.tip && <InfoTip title={l.label}>{l.tip}</InfoTip>}</span>
                           </td>
-                          {cols.map(c => cell(yearView ? c.yr : c.ym, c[l.k], l))}
-                          {total && (l.k === 'cumCash'
-                            ? <td style={{ ...tCell, borderLeft: `1px solid ${T.border}` }} />
-                            : cell('total', total[l.k], l, { borderLeft: `1px solid ${T.border}`, fontWeight: 600 }))}
+                          {cols.map(c => cell(yearView ? c.yr : c.ym, get(c, l), l, l.hl && c.stepped ? { background: HILITE } : {}))}
+                          {total && cell('total', get(total, l), l, { borderLeft: `1px solid ${T.border}`, fontWeight: 600 })}
                         </tr>
                       ))}
                     </tbody>
@@ -469,9 +613,106 @@ export default function ProjectionsPlanner({ clientId }) {
                 </div>
               )
             })()}
+            {(() => {
+              // The balance sheet, on the same columns as the table above.
+              const yearView = view === 'all'
+              const yi = proj.years[view] ? view : 0
+              const bs = buildProjectedBalanceSheet(proj, base, {
+                ledger, loan: loanActive ? loan : null,
+                columns: yearView ? proj.years.map(y => y.to) : proj.rows.filter(r => r.yr === yi).map(r => r.ym),
+              })
+              if (!bs) return null
+              const floor = Number(owner.cashFloor) || 0
+              const notes = {
+                cash: 'The bank balance from the table above.',
+                card: 'Paid off from the loan at closing, and assumed to be cleared each month after that.',
+                salesTax: 'The balance owed to the state, paid from the loan at closing. After that, sales tax is assumed to be sent in as it is collected.',
+                accountant: 'The accountant’s bill, paid from the loan at closing.',
+                loanCurrent: 'The loan principal that falls due in the twelve months after each month end.',
+                loanLong: 'The loan principal that falls due more than twelve months out.',
+              }
+              const num = (key, v, extra = {}) => (
+                <td key={key} style={{ ...tCell, color: v < 0 ? T.danger : T.charcoal, ...extra }}>
+                  {Math.abs(v) < 0.5 ? '—' : v < 0 ? `(${fmt(-v).slice(1)})` : fmt(v).slice(1)}
+                </td>
+              )
+              // The opening (books) column goes last, in the Year column's slot
+              // above, so each month sits under the same month of the P&L.
+              const reorder = values => [...values.slice(1), values[0]]
+              const isOpen = i => i === bs.columns.length - 1
+              const first = { borderLeft: `1px solid ${T.border}`, color: '#6b7280' }
+              const line = (label, values, o = {}) => (
+                <tr key={label} style={{ borderTop: o.rule ? `1px solid ${T.border}` : '1px solid #F0EEE9', background: o.computed ? T.page : undefined }}>
+                  <td style={{ ...tName, whiteSpace: 'normal', minWidth: 190, maxWidth: 250, paddingLeft: o.indent ?? 0, fontWeight: o.bold ? (o.computed ? 700 : 600) : 400, color: o.bold ? T.navy : T.charcoal, position: 'sticky', left: 0, background: o.computed ? T.page : T.card }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{label}{o.tip && <InfoTip title={label}>{o.tip}</InfoTip>}</span>
+                  </td>
+                  {reorder(values).map((v, i) => o.ratio
+                    ? <td key={i} style={{ ...tCell, ...(isOpen(i) ? first : {}), fontWeight: 600, color: v == null ? '#9ca3af' : v < 1 ? T.danger : T.navy }}>{v == null ? '—' : `${v.toFixed(2)}×`}</td>
+                    : num(i, v, { ...(isOpen(i) ? first : {}), ...(o.bold ? { fontWeight: 600, color: v < 0 ? T.danger : isOpen(i) ? '#6b7280' : T.navy } : {}), ...(o.cash && !isOpen(i) && v < floor ? { color: v < 0 ? T.danger : AMBER } : {}) }))}
+                </tr>
+              )
+              const head = title => (
+                <tr key={`h-${title}`} style={{ borderTop: `1px solid ${T.border}` }}>
+                  <td colSpan={bs.columns.length + 1} style={{ ...tName, paddingTop: 9, fontSize: 9.5, fontWeight: 700, color: T.gold, textTransform: 'uppercase', letterSpacing: '.06em' }}>
+                    <span style={{ position: 'sticky', left: 0 }}>{title}</span>
+                  </td>
+                </tr>
+              )
+              const sec = key => bs.sections.find(s => s.key === key)
+              const block = key => {
+                const s = sec(key)
+                if (!s.rows.length) return []
+                return [
+                  head(s.title),
+                  ...s.rows.map(r => line(r.name, r.values, { indent: 16, tip: notes[r.note], cash: r.note === 'cash' })),
+                  line(`Total ${s.title}`, s.totals, { bold: true, rule: true }),
+                ]
+              }
+              return (
+                <div style={{ marginTop: 22 }}>
+                  <div style={{ ...panelLabel, display: 'flex', alignItems: 'center', gap: 5 }}>
+                    Balance sheet · {yearView ? 'year ends' : 'month ends'}
+                    <InfoTip title="Projected balance sheet">
+                      Opens with the ledger’s balances at the end of {fmtPeriod(base.endYm)} (the grey column) and rolls forward with the projection.
+                      Cash is the bank balance above. What the loan pays off at closing — the state, the credit card, the accountant — is carried
+                      at the payoff figures from the Term Loan Planner and drops to zero once the loan closes. The term loan is split into the
+                      principal due within twelve months (current) and the rest (long-term). Inventory and anything else the projection doesn’t
+                      model stay at their ledger balances. Equity is assets less liabilities: it moves with net income less owner draws.
+                    </InfoTip>
+                  </div>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ borderCollapse: 'collapse', fontSize: 11.5, tableLayout: 'fixed', width: gridWidth(bs.columns.length - 1, yearView, true) }}>
+                      {gridCols(bs.columns.length - 1, yearView, true)}
+                      <thead>
+                        <tr>
+                          <th style={{ ...tHead, textAlign: 'left', position: 'sticky', left: 0, background: T.card }}>As of the end of</th>
+                          {reorder(bs.columns).map((ym, i) => (
+                            <th key={ym} style={{ ...tHead, whiteSpace: 'normal', ...(isOpen(i) ? first : {}) }}>{isOpen(i) ? `${fmtYm(ym)} books` : yearView ? `Year ${i + 1}` : fmtYm(ym)}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {block('currentAssets')}
+                        {block('nonCurrentAssets')}
+                        {line('TOTAL ASSETS', bs.totalAssets, { bold: true, rule: true, computed: true })}
+                        {block('currentLiabilities')}
+                        {block('longTermLiabilities')}
+                        {line('TOTAL LIABILITIES', bs.totalLiabilities, { bold: true, rule: true, computed: true })}
+                        {head('Equity')}
+                        {line('Owner’s equity', bs.equity, { indent: 16, tip: 'Total assets less total liabilities. It rises with net income and falls with owner draws and the loan fee.' })}
+                        {line('TOTAL LIABILITIES & EQUITY', bs.totalAssets, { bold: true, rule: true, computed: true })}
+                        {line('Working capital', bs.workingCapital, { rule: true, tip: 'Current assets less current liabilities.' })}
+                        {line('Current ratio', bs.currentRatio, { ratio: true, tip: 'Current assets divided by current liabilities.' })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )
+            })()}
             <p style={{ fontSize: 10.5, color: '#9ca3af', margin: '8px 0 0', lineHeight: 1.5 }}>
-              Owner cost each month is gross pay plus {Number(owner.payrollTaxPct)}% employer payroll tax; draws come on top, out of cash. Months in navy headings pay the
-              {' '}{fmt(target)} target. Income tax is left out, and so is the cash growth ties up: more sales means more
+              Laid out like the P&amp;L statement: expense sections show money spent as positive figures, the computed lines are signed, and the cash section shows money going out in parentheses.
+              The owner’s gross pay and the {Number(owner.payrollTaxPct)}% employer tax on it have their own lines under Labor, beside the part-time staff; draws come on top, out of cash. Months in navy headings pay the
+              {' '}{fmt(target)} target, and the shaded figures are the ones the step-up moves. In the year column the bank balance is the year’s last. Income tax is left out, and so is the cash growth ties up: more sales means more
               inventory on the shelf, bought before it sells. The year column for “Pay it can carry” is the year’s monthly average.
             </p>
           </div>
